@@ -6,11 +6,26 @@ GRANT INSERT ON customers, orders, order_details TO mcp_app;
 GRANT INSERT (product_id, product_name, supplier_id, category_id, quantity_per_unit,
   unit_price, units_in_stock, units_on_order, reorder_level, discontinued)
   ON TABLE products TO mcp_app;
+GRANT UPDATE (product_name, supplier_id, category_id, quantity_per_unit, unit_price,
+  units_in_stock, units_on_order, reorder_level, discontinued)
+  ON TABLE products TO mcp_app;
+GRANT INSERT (category_name, description) ON TABLE categories TO mcp_app;
+GRANT UPDATE (category_name, description) ON TABLE categories TO mcp_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE northwind_embeddings TO mcp_app;
+GRANT USAGE, SELECT ON SEQUENCE northwind_embeddings_id_seq TO mcp_app;
+DO $$
+DECLARE
+  category_sequence text;
+BEGIN
+  category_sequence := pg_get_serial_sequence('public.categories', 'category_id');
+  IF category_sequence IS NOT NULL THEN
+    EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO mcp_app', category_sequence);
+  END IF;
+END
+$$;
 GRANT INSERT ON TABLE suppliers TO mcp_app;
 GRANT INSERT (territory_id, territory_description, region_id) ON TABLE territories TO mcp_app;
 GRANT UPDATE (phone) ON customers TO mcp_app;
-GRANT UPDATE (units_in_stock) ON products TO mcp_app;
-GRANT UPDATE (unit_price) ON TABLE products TO mcp_app;
 GRANT UPDATE (discount) ON TABLE order_details TO mcp_app;
 GRANT INSERT (employee_id, last_name, first_name, title, title_of_courtesy, birth_date,
   hire_date, address, city, region, postal_code, country, home_phone, extension, notes,

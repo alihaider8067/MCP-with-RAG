@@ -4,6 +4,7 @@ import pg from "pg";
 import { z } from "zod";
 import { isRelated } from "./check.js";
 import { embedTexts, toVectorLiteral } from "./embeddings.js";
+import { syncProductEmbeddings } from "./catalog-index.js";
 
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 pool.on("error", e => console.error(e.message));
@@ -16,7 +17,8 @@ const server = new McpServer(
   { instructions:
       "For EVERY user message, including weather, news or code, call check_question first. " +
       "Follow its result exactly. Never answer from your own knowledge. " +
-      "Use SQL tools for exact database facts and semantic_search for descriptive product matching." }
+      "Use SQL tools for exact database facts and semantic_search for descriptive product matching. " +
+      "Use the product and category write tools for catalog changes; they update semantic embeddings automatically." }
 );
 
 server.tool(
@@ -99,7 +101,7 @@ server.tool(
   },
 );
 
-server.tool("create_product", "Create a new Northwind product. Confirm with the user first.",
+server.tool("create_product", "Create a Northwind product and index it for semantic search. Confirm with the user first.",
   {
     product_name: z.string().trim().min(1).max(40),
     supplier_id: z.number().int().positive().optional(),
@@ -128,8 +130,124 @@ server.tool("create_product", "Create a new Northwind product. Confirm with the 
         [product_id, product_name, supplier_id ?? null, category_id ?? null, quantity_per_unit ?? null,
          unit_price ?? null, units_in_stock ?? null, units_on_order ?? null, reorder_level ?? null],
       )).rows;
+      const embeddings_indexed = await syncProductEmbeddings(db, { productIds: [product_id] });
       await db.query("COMMIT");
-      return reply(rows[0]);
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
+  });
+
+server.tool("update_product", "Update a Northwind product and refresh its semantic-search embedding. Confirm with the user first.",
+  {
+    product_id: z.number().int().positive(),
+    product_name: z.string().trim().min(1).max(40).optional(),
+    supplier_id: z.number().int().positive().optional(),
+    category_id: z.number().int().positive().optional(),
+    quantity_per_unit: z.string().trim().max(20).optional(),
+    unit_price: z.number().finite().nonnegative().optional(),
+    units_in_stock: z.number().int().nonnegative().optional(),
+    units_on_order: z.number().int().nonnegative().optional(),
+    reorder_level: z.number().int().nonnegative().optional(),
+    discontinued: z.number().int().min(0).max(1).optional(),
+  },
+  async args => {
+    const fields: { column: string; value: unknown }[] = [
+      { column: "product_name", value: args.product_name },
+      { column: "supplier_id", value: args.supplier_id },
+      { column: "category_id", value: args.category_id },
+      { column: "quantity_per_unit", value: args.quantity_per_unit },
+      { column: "unit_price", value: args.unit_price },
+      { column: "units_in_stock", value: args.units_in_stock },
+      { column: "units_on_order", value: args.units_on_order },
+      { column: "reorder_level", value: args.reorder_level },
+      { column: "discontinued", value: args.discontinued },
+    ].filter(field => field.value !== undefined);
+    if (fields.length === 0) return reply({ error: "No product fields provided" });
+
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
+      const rows = (await db.query(
+        `UPDATE products SET ${setClause} WHERE product_id=$1
+         RETURNING product_id, product_name, supplier_id, category_id, quantity_per_unit,
+                   unit_price, units_in_stock, units_on_order, reorder_level, discontinued`,
+        [args.product_id, ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Product not found" });
+      }
+      const embeddings_indexed = await syncProductEmbeddings(db, { productIds: [args.product_id] });
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
+  });
+
+server.tool("create_category", "Create a Northwind product category. Confirm with the user first.",
+  {
+    category_name: z.string().trim().min(1).max(15),
+    description: z.string().trim().max(5000).optional(),
+  },
+  async ({ category_name, description }) => {
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        `INSERT INTO categories (category_name, description)
+         VALUES ($1, $2)
+         RETURNING category_id, category_name, description`,
+        [category_name, description ?? null],
+      )).rows;
+      const indexed_products = await syncProductEmbeddings(db, { categoryIds: [rows[0].category_id] });
+      await db.query("COMMIT");
+      return reply({ ...rows[0], indexed_products });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
+  });
+
+server.tool("update_category", "Update a Northwind category and re-index all products in it. Confirm with the user first.",
+  {
+    category_id: z.number().int().positive(),
+    category_name: z.string().trim().min(1).max(15).optional(),
+    description: z.string().trim().max(5000).optional(),
+  },
+  async args => {
+    const fields = [
+      { column: "category_name", value: args.category_name },
+      { column: "description", value: args.description },
+    ].filter((field): field is { column: string; value: string } => field.value !== undefined);
+    if (fields.length === 0) return reply({ error: "No category fields provided" });
+
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const setClause = fields.map((field, index) => `${field.column}=$${index + 2}`).join(", ");
+      const rows = (await db.query(
+        `UPDATE categories SET ${setClause} WHERE category_id=$1
+         RETURNING category_id, category_name, description`,
+        [args.category_id, ...fields.map(field => field.value)],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Category not found" });
+      }
+      const indexed_products = await syncProductEmbeddings(db, { categoryIds: [args.category_id] });
+      await db.query("COMMIT");
+      return reply({ ...rows[0], indexed_products });
     } catch (e) {
       await db.query("ROLLBACK");
       return reply({ error: (e as Error).message });
@@ -258,16 +376,32 @@ server.tool("update_customer_phone", "Update a customer's phone",
     return reply(rows[0] ?? { error: "Customer not found" });
   });
 
-server.tool("update_product_unit_price", "Update a product's unit price. Confirm with the user first.",
+server.tool("update_product_unit_price", "Update a product's unit price and refresh its semantic-search embedding. Confirm with the user first.",
   {
     product_id: z.number().int().positive(),
     unit_price: z.number().finite().nonnegative(),
   },
   async ({ product_id, unit_price }) => {
-    const rows = await query(
-      "UPDATE products SET unit_price=$2 WHERE product_id=$1 RETURNING product_id, product_name, unit_price",
-      [product_id, unit_price]);
-    return reply(rows[0] ?? { error: "Product not found" });
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const rows = (await db.query(
+        "UPDATE products SET unit_price=$2 WHERE product_id=$1 RETURNING product_id, product_name, unit_price",
+        [product_id, unit_price],
+      )).rows;
+      if (rows.length === 0) {
+        await db.query("ROLLBACK");
+        return reply({ error: "Product not found" });
+      }
+      const embeddings_indexed = await syncProductEmbeddings(db, { productIds: [product_id] });
+      await db.query("COMMIT");
+      return reply({ ...rows[0], embeddings_indexed });
+    } catch (e) {
+      await db.query("ROLLBACK");
+      return reply({ error: (e as Error).message });
+    } finally {
+      db.release();
+    }
   });
 
 server.tool("create_employee", "Create an employee. Confirm with the user first.",
