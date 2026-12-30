@@ -1,55 +1,31 @@
-const model = "text-embedding-3-small";
-const dimensions = 1536;
+import { env, pipeline } from "@huggingface/transformers";
+import type { FeatureExtractionPipeline } from "@huggingface/transformers";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-type EmbeddingItem = {
-  index: number;
-  embedding: number[];
-};
+const model = "onnx-community/all-MiniLM-L6-v2-ONNX";
+export const EMBEDDING_DIMENSIONS = 384;
 
-const isEmbeddingItem = (item: unknown): item is EmbeddingItem => {
-  if (!item || typeof item !== "object") return false;
-  const candidate = item as Partial<EmbeddingItem>;
-  return Number.isInteger(candidate.index) &&
-    Array.isArray(candidate.embedding) &&
-    candidate.embedding.length === dimensions &&
-    candidate.embedding.every(value => typeof value === "number" && Number.isFinite(value));
-};
+env.cacheDir = process.env.TRANSFORMERS_CACHE ?? join(tmpdir(), "northwind-transformers");
+
+let extractorPromise: Promise<FeatureExtractionPipeline> | undefined;
+
+const isVector = (value: unknown): value is number[] =>
+  Array.isArray(value) &&
+  value.length === EMBEDDING_DIMENSIONS &&
+  value.every(item => typeof item === "number" && Number.isFinite(item));
 
 export async function embedTexts(texts: string[]): Promise<number[][]> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("OPENAI_API_KEY must be configured to use semantic search");
   if (texts.length === 0) return [];
 
-  const response = await fetch("https://api.openai.com/v1/embeddings", {
-    method: "POST",
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({ model, input: texts, dimensions }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Embedding request failed: HTTP ${response.status}: ${await response.text()}`);
+  const extractor = await (extractorPromise ??= pipeline("feature-extraction", model));
+  const output = await extractor(texts, { pooling: "mean", normalize: true });
+  const vectors: unknown = output.tolist();
+  if (!Array.isArray(vectors) || vectors.length !== texts.length || !vectors.every(isVector)) {
+    throw new Error("Local embedding model returned invalid vectors");
   }
 
-  const payload: unknown = await response.json();
-  if (!payload || typeof payload !== "object" || !("data" in payload) || !Array.isArray(payload.data)) {
-    throw new Error("Embedding response did not contain a data array");
-  }
-
-  if (!payload.data.every(isEmbeddingItem) || payload.data.length !== texts.length) {
-    throw new Error("Embedding response contained invalid or incomplete vectors");
-  }
-  const items = payload.data.slice().sort((a, b) => a.index - b.index);
-
-  return items.map((item, index) => {
-    if (item.index !== index) {
-      throw new Error("Embedding response contained an invalid vector");
-    }
-    return item.embedding;
-  });
+  return vectors;
 }
 
 export const toVectorLiteral = (vector: number[]) => `[${vector.join(",")}]`;
